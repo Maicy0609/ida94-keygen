@@ -349,28 +349,54 @@ class PatchOutcome:
     already: int
     applied: bool
     backup: Path | None = None
+    offsets: tuple[int, ...] = ()
+    error: str = ""
 
-    def describe(self) -> str:
+    def describe(self, verbose: bool = False) -> str:
+        if self.error:
+            return f"{self.path.name}: {self.error}"
         if self.hits == 0:
             if self.already:
                 return f"{self.path.name}: already patched ({self.already} occurrence(s))"
             return f"{self.path.name}: pattern not found"
         verb = "patched" if self.applied else "would patch"
         note = f", backup {self.backup.name}" if self.backup is not None else ""
-        return f"{self.path.name}: {verb} {self.hits} occurrence(s){note}"
+        line = f"{self.path.name}: {verb} {self.hits} occurrence(s){note}"
+        if verbose:
+            spots = " ".join(f"@{offset:#010x}" for offset in self.offsets)
+            line += f"\n    {spots}"
+        return line
 
 
-def count_occurrences(data: bytes, needle: bytes) -> int:
+@dataclass(frozen=True, slots=True)
+class RevertOutcome:
+    path: Path
+    status: str
+    applied: bool
+    backup: Path | None = None
+
+    def describe(self) -> str:
+        if self.status == "restored":
+            return f"{self.path.name}: restored from {self.backup.name if self.backup else '.bak'}"
+        return f"{self.path.name}: {self.status}"
+
+
+def find_all(data: bytes, needle: bytes) -> list[int]:
+    """Every offset at which ``needle`` starts, including overlapping hits."""
     if not needle:
         raise ValueError("needle must be non-empty")
-    count = 0
+    hits: list[int] = []
     start = 0
     while True:
         found = data.find(needle, start)
         if found < 0:
-            return count
-        count += 1
+            return hits
+        hits.append(found)
         start = found + 1
+
+
+def count_occurrences(data: bytes, needle: bytes) -> int:
+    return len(find_all(data, needle))
 
 
 def replace_all(data: bytes, needle: bytes, replacement: bytes) -> tuple[bytes, int]:
@@ -400,23 +426,92 @@ def patch_binary(path: Path, *, apply: bool) -> PatchOutcome:
     """
     search = bytes.fromhex(PATCH_SEARCH_HEX)
     replacement = bytes.fromhex(PATCH_REPLACE_HEX)
-    data = path.read_bytes()
+    try:
+        data = path.read_bytes()
+    except PermissionError:
+        return PatchOutcome(
+            path=path, hits=0, already=0, applied=False,
+            error="permission denied reading (run as administrator)",
+        )
 
     already = count_occurrences(data, replacement)
-    hits = count_occurrences(data, search)
+    offsets = find_all(data, search)
+    hits = len(offsets)
     if hits == 0:
         return PatchOutcome(path=path, hits=0, already=already, applied=False)
 
-    new_data, replaced = replace_all(data, search, replacement)
-    backup: Path | None = None
-    if apply:
-        backup = path.with_suffix(path.suffix + ".bak")
-        if not backup.exists():
-            backup.write_bytes(data)
-        path.write_bytes(new_data)
+    try:
+        new_data, replaced = replace_all(data, search, replacement)
+        backup: Path | None = None
+        if apply:
+            backup = path.with_suffix(path.suffix + ".bak")
+            if not backup.exists():
+                backup.write_bytes(data)
+            path.write_bytes(new_data)
+    except PermissionError:
+        return PatchOutcome(
+            path=path, hits=hits, already=already, applied=False,
+            offsets=tuple(offsets),
+            error="permission denied writing (run as administrator)",
+        )
+
     return PatchOutcome(
-        path=path, hits=replaced, already=already, applied=apply, backup=backup
+        path=path,
+        hits=replaced,
+        already=already,
+        applied=apply,
+        backup=backup,
+        offsets=tuple(offsets),
     )
+
+
+def revert_binary(path: Path, *, apply: bool) -> RevertOutcome:
+    """Restore one binary from its ``.bak`` sibling, verifying the backup.
+
+    Refuses to touch anything unless the backup demonstrably holds the
+    unpatched image; a wrong or stale backup would be worse than no undo.
+    """
+    search = bytes.fromhex(PATCH_SEARCH_HEX)
+    replacement = bytes.fromhex(PATCH_REPLACE_HEX)
+    backup = path.with_suffix(path.suffix + ".bak")
+
+    if not backup.is_file():
+        return RevertOutcome(path=path, status="no backup found", applied=False)
+    try:
+        original = backup.read_bytes()
+        current = path.read_bytes()
+    except PermissionError:
+        return RevertOutcome(
+            path=path, status="permission denied (run as administrator)", applied=False
+        )
+
+    if not find_all(original, search):
+        return RevertOutcome(
+            path=path,
+            status="backup does not contain the unpatched image, refusing",
+            applied=False,
+            backup=backup,
+        )
+    if current == original:
+        return RevertOutcome(
+            path=path, status="already pristine (matches backup)", applied=False, backup=backup
+        )
+    if not apply:
+        return RevertOutcome(
+            path=path, status="would restore from backup", applied=False, backup=backup
+        )
+    try:
+        path.write_bytes(original)
+    except PermissionError:
+        return RevertOutcome(
+            path=path, status="permission denied (run as administrator)", applied=False
+        )
+    restored = path.read_bytes()
+    if find_all(restored, replacement):
+        return RevertOutcome(
+            path=path, status="restore incomplete, patched image still present", applied=False
+        )
+    return RevertOutcome(path=path, status="restored", applied=True, backup=backup)
 
 
 def patch_directory(root: Path, *, apply: bool) -> list[PatchOutcome]:
@@ -426,6 +521,16 @@ def patch_directory(root: Path, *, apply: bool) -> list[PatchOutcome]:
         if not candidate.is_file():
             continue
         outcomes.append(patch_binary(candidate, apply=apply))
+    return outcomes
+
+
+def revert_directory(root: Path, *, apply: bool) -> list[RevertOutcome]:
+    outcomes: list[RevertOutcome] = []
+    for name in PATCH_TARGETS:
+        candidate = root / name
+        if not candidate.is_file():
+            continue
+        outcomes.append(revert_binary(candidate, apply=apply))
     return outcomes
 
 
@@ -439,6 +544,8 @@ class Options:
     output: Path = field(default_factory=lambda: Path("idapro.hexlic"))
     ida_dir: Path | None = None
     apply: bool = False
+    revert: bool = False
+    verbose: bool = False
     name: str = "auth"
     email: str = "admin@hex-rays.com"
     version: str = "9.4"
@@ -460,7 +567,18 @@ def parse_args(argv: list[str]) -> Options:
     parser.add_argument(
         "--apply",
         action="store_true",
-        help="write the binary patch (default: report only, nothing modified)",
+        help="write the binary patch or revert (default: report only, nothing modified)",
+    )
+    parser.add_argument(
+        "--revert",
+        action="store_true",
+        help="restore binaries from their .bak copies instead of patching",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="print the file offset of every patched occurrence",
     )
     parser.add_argument("--name", default="auth")
     parser.add_argument("--email", default="admin@hex-rays.com")
@@ -471,6 +589,8 @@ def parse_args(argv: list[str]) -> Options:
         output=parsed.out,
         ida_dir=parsed.ida_dir,
         apply=parsed.apply,
+        revert=parsed.revert,
+        verbose=parsed.verbose,
         name=parsed.name,
         email=parsed.email,
         version=parsed.version,
@@ -479,6 +599,9 @@ def parse_args(argv: list[str]) -> Options:
 
 
 def run(options: Options) -> int:
+    if options.revert:
+        return run_revert(options)
+
     signer = RsaSigner.from_hex(MODULUS_HEX, PRIVATE_EXPONENT_HEX)
     spec = LicenseSpec(
         name=options.name,
@@ -497,10 +620,27 @@ def run(options: Options) -> int:
         print(f"no patch targets under {options.ida_dir}", file=sys.stderr)
         return 1
     for outcome in outcomes:
-        print(outcome.describe())
+        print(outcome.describe(verbose=options.verbose))
     if not options.apply:
         print("dry run: pass --apply to modify binaries")
     return 0
+
+
+def run_revert(options: Options) -> int:
+    """Undo path: restores from backups, never touches the license file."""
+    if options.ida_dir is None:
+        print("--revert requires --ida-dir", file=sys.stderr)
+        return 1
+    outcomes = revert_directory(options.ida_dir, apply=options.apply)
+    if not outcomes:
+        print(f"no patch targets under {options.ida_dir}", file=sys.stderr)
+        return 1
+    for outcome in outcomes:
+        print(outcome.describe())
+    if not options.apply:
+        print("dry run: pass --apply to actually restore")
+    failures = [o for o in outcomes if o.status not in ("restored", "would restore from backup")]
+    return 0 if not failures else 1
 
 
 def main(argv: list[str] | None = None) -> int:

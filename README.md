@@ -28,6 +28,9 @@ node keygen-9.4.js
 python3 keygen-9.4.py                                   # 只生成授权文件
 python3 keygen-9.4.py --ida-dir /opt/ida                # 只报告，不改动
 python3 keygen-9.4.py --ida-dir /opt/ida --apply        # 真正打补丁，写 .bak
+python3 keygen-9.4.py --ida-dir /opt/ida -v --apply     # 顺带打印每处命中偏移
+python3 keygen-9.4.py --ida-dir /opt/ida --revert       # 回滚：先报告
+python3 keygen-9.4.py --ida-dir /opt/ida --revert --apply
 python3 keygen-9.4.py --name nono --email me@mail.tld   # 自定义授权身份
 ```
 
@@ -36,12 +39,16 @@ python3 keygen-9.4.py --name nono --email me@mail.tld   # 自定义授权身份
 ```
 -o, --out PATH        输出路径，默认 idapro.hexlic
 --ida-dir PATH        含 IDA 二进制的目录；只有配 --apply 才会写盘
---apply               真正修改二进制（默认只报告）
+--apply               真正修改/还原二进制（默认只报告）
+--revert              从 .bak 还原，而不是打补丁
+-v, --verbose         打印每处命中的文件偏移
 --name NAME           授权所有者，默认 auth
 --email EMAIL         授权邮箱，默认 admin@hex-rays.com
 --version VER         产品版本，默认 9.4
 -q, --quiet           静默
 ```
+
+生成授权文件不需要任何二进制在场。`--revert` 模式下完全不碰 `idapro.hexlic`。
 
 把生成的 `idapro.hexlic` 放到 IDA 安装目录（或 `~/.idapro/` 下的 `ida.hexlic`，headless 场景用后者）。
 
@@ -56,6 +63,10 @@ python3 keygen-9.4.py --name nono --email me@mail.tld   # 自定义授权身份
 ```
 
 16 个 add-on：`LUMINA TEAMS HEXX86 HEXX64 HEXARM HEXARM64 HEXMIPS HEXMIPS64 HEXPPC HEXPPC64 HEXRV HEXRV64 HEXARC HEXARC64 HEXV850 HEXDALVIK`。不含云组件。
+
+`end_date` 的十年跨度（2024-08-10 → 2033-12-31）是原始脚本沿用的值。社区版注释称
+有效期不得超过十年（`This can't be more than 10 years!`），此说法**未经验证**，
+超出后是否被拒未做测试。
 
 ### 签名流程
 
@@ -97,11 +108,25 @@ replace: a107b71c8a08ba53…   (128 B)
 
 Python 版用循环 `find` 处理全部命中；JS 原版 `indexOf` + 单次 `set` 在存在两处副本时会漏掉第二处（Linux 的 `libida.so` 实测有两处）。
 
-macOS 上改完 `.dylib` 需要重新签名，否则加载失败：
+macOS 上改完 `.dylib` 必须先移除旧签名再重签，否则加载时报
+`Termination Reason: Namespace CODESIGNING, Code 2, Invalid Page`：
 
 ```bash
-codesign --force --sign - libida.dylib
+sudo codesign --remove-signature '/Applications/IDA Professional 9.4.app'
+sudo codesign --force --deep --sign - '/Applications/IDA Professional 9.4.app'
 ```
+
+打补丁前会为每个二进制留一份 `<name>.bak`。回滚不依赖脚本里的搜索串，
+直接把备份写回去，并在还原后复核补丁串确实已消失：
+
+```bash
+python3 keygen-9.4.py --ida-dir /opt/ida --revert            # 只报告
+python3 keygen-9.4.py --ida-dir /opt/ida --revert --apply    # 真的还原
+```
+
+备份不可信时拒绝执行——如果 `.bak` 里不含未打补丁的原始镜像（比如备份本身
+就是改过的），脚本会报 `backup does not contain the unpatched image, refusing`
+而不是覆盖回去。
 
 ## 验证
 
